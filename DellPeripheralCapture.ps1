@@ -55,6 +55,7 @@ $sync = [hashtable]::Synchronized(@{
     MonitorCount    = 0
     StableSeconds   = 0.0
     LastScan        = $null
+    NextScanAt      = $null
     DDPMInstalled   = $false
     DcmAvailable    = $false
     LastError       = ''
@@ -186,11 +187,14 @@ $worker = {
             $sn   = if ($m.SerialNumberID)   { -join ($m.SerialNumberID   | Where-Object {$_ -ne 0} | ForEach-Object {[char]$_}) } else { '' }
             if ($mfg -ne 'DEL') { continue }
             if (-not $sn -or $sn -eq '0' -or $sn.Trim() -eq '') { continue }
-            $warn = if (Test-StFormat $sn) { '' } else { 'ST not 7-char Dell format' }
-            $cands = @([pscustomobject]@{ Source='WmiMonitorID'; Value=$sn; Confidence=$sync.Conf.WMIMON; Age='live' })
+            # Newer Dell panels burn the 7-char Service Tag into EDID; older ones (e.g. P2217H)
+            # store a 12-char factory serial instead. If it's not a 7-char ST, flag + lower confidence.
+            if (Test-StFormat $sn) { $conf=$sync.Conf.WMIMON; $warn='' }
+            else { $conf=45; $warn='Looks like a serial number, not a 7-char Service Tag - read the sticker and Edit' }
+            $cands = @([pscustomobject]@{ Source='WmiMonitorID'; Value=$sn; Confidence=$conf; Age='live' })
             $out += [pscustomobject]@{
                 Id='MON|'+$m.InstanceName; DeviceType='Monitor'; Model=$name; ServiceTag=$sn
-                Confidence=$sync.Conf.WMIMON; Source='WmiMonitorID'; Warning=$warn; Candidates=$cands; Present=$true
+                Confidence=$conf; Source='WmiMonitorID'; Warning=$warn; Candidates=$cands; Present=$true
             }
         }
         return $out
@@ -267,6 +271,7 @@ $worker = {
             $sync.LastError = $_.ToString()
             WLog ERROR "scan loop: $_"
         }
+        $sync.NextScanAt = (Get-Date).AddMilliseconds($sync.ScanIntervalMs)
         $waited = 0
         while (-not $sync.Stop -and -not $sync.RescanNow -and $waited -lt $sync.ScanIntervalMs) { Start-Sleep -Milliseconds 100; $waited += 100 }
         $sync.RescanNow = $false
@@ -295,15 +300,18 @@ $HostName  = $env:COMPUTERNAME
 $HostST    = if ($bios) { $bios.SerialNumber } else { '(unknown)' }
 $HostModel = if ($cs)   { "$($cs.Manufacturer) $($cs.Model)" } else { '(unknown)' }
 
-# palette
-$cBg     = [System.Drawing.Color]::FromArgb(245,246,248)
-$cCard   = [System.Drawing.Color]::White
-$cInk    = [System.Drawing.Color]::FromArgb(30,33,38)
-$cMuted  = [System.Drawing.Color]::FromArgb(110,116,124)
-$cHead   = [System.Drawing.Color]::FromArgb(0,103,184)   # Dell blue-ish
-$cGreen  = [System.Drawing.Color]::FromArgb(33,160,80)
-$cYellow = [System.Drawing.Color]::FromArgb(206,150,0)
-$cRed    = [System.Drawing.Color]::FromArgb(200,55,55)
+# palette - DARK mode with blue accents
+$cBg     = [System.Drawing.Color]::FromArgb(22,24,29)     # window background
+$cCard   = [System.Drawing.Color]::FromArgb(33,36,43)     # card panels
+$cCard2  = [System.Drawing.Color]::FromArgb(43,47,56)     # device card inner
+$cField  = [System.Drawing.Color]::FromArgb(48,52,62)     # textboxes / combos / buttons
+$cInk    = [System.Drawing.Color]::FromArgb(232,234,238)  # primary text
+$cMuted  = [System.Drawing.Color]::FromArgb(150,157,167)  # secondary text
+$cHead   = [System.Drawing.Color]::FromArgb(74,158,255)   # blue accent (headers)
+$cAccent = [System.Drawing.Color]::FromArgb(0,120,215)    # primary button
+$cGreen  = [System.Drawing.Color]::FromArgb(64,200,110)
+$cYellow = [System.Drawing.Color]::FromArgb(235,185,45)
+$cRed    = [System.Drawing.Color]::FromArgb(235,95,95)
 $fBig    = New-Object System.Drawing.Font('Segoe UI',15,[System.Drawing.FontStyle]::Bold)
 $fMed    = New-Object System.Drawing.Font('Segoe UI',10)
 $fSmall  = New-Object System.Drawing.Font('Segoe UI',8)
@@ -312,9 +320,36 @@ $fHead   = New-Object System.Drawing.Font('Segoe UI',9,[System.Drawing.FontStyle
 # row model held by UI (merged auto + manual)
 $Script:Rows         = New-Object System.Collections.ArrayList   # row objects
 $Script:LastAutoLbl  = ''
+$Script:LastAutoSig  = ''     # device signature at last auto-capture (prevents re-capture of same setup)
 $Script:ManualSeq    = 0
 $Script:ToastUntil   = Get-Date
 $Script:CardIdsShown = ''
+
+# shared ToolTip for the confidence/source TIL
+$tt = New-Object System.Windows.Forms.ToolTip
+$tt.AutoPopDelay = 30000; $tt.InitialDelay = 250; $tt.ReshowDelay = 100; $tt.IsBalloon = $false
+
+function Get-ConfidenceHelp {
+    @"
+CONFIDENCE = how sure we are this Service Tag is what's at THIS desk, right now.
+Dot color:  green >=90    yellow 50-89    red <50
+
+Where the value comes from (highest score wins):
+  95  Dell Command | Monitor - live read from the dock over WMI
+  95  Monitor - WmiMonitorID, the tag Dell burns into the screen's EDID
+  90  Dell log 'Connected' event, model matches the dock plugged in, < 10 min old
+ 50-85 same log event but older (less sure the dock didn't change since)
+  45  Monitor returned a serial number, not a 7-char Service Tag (old panel - check sticker)
+  20  dock seen on USB but no log entry yet ('waiting' - give it 5-10s)
+
+Docks have no tag in USB - we read it from Dell's logs:
+  1) TechHub  C:\ProgramData\Dell\DTP\Logs\DTP.Instrumentation.SubAgent
+  2) DDPM     C:\ProgramData\Dell\DDPM.Subagent  (2.3+ hashes it, so skipped)
+
+Click 'Sources' on a card to see every candidate and why one won.
+A manual Edit always wins (conf 100) - your eyes beat the sensor.
+"@
+}
 
 function New-ConfColor($c) {
     if ($c -ge 90) { return $cGreen } elseif ($c -ge 50) { return $cYellow } else { return $cRed }
@@ -341,10 +376,18 @@ function Test-DeskValid {
     return $true
 }
 
+function Step-DeskNumber {
+    if ($txtNum.Text.Trim() -match '^\d+$') { $txtNum.Text = [string]([int]$txtNum.Text.Trim() + 1) }
+}
+
+function Get-DeviceSignature {
+    return (($Script:Rows | Sort-Object Id | ForEach-Object { "$($_.Id)=$($_.ServiceTag)" }) -join '|')
+}
+
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "$AppTitle  v$AppVersion"
-$form.Size = New-Object System.Drawing.Size(920, 880)
-$form.MinimumSize = New-Object System.Drawing.Size(880, 800)
+$form.Size = New-Object System.Drawing.Size(920, 920)
+$form.MinimumSize = New-Object System.Drawing.Size(880, 840)
 $form.StartPosition = 'CenterScreen'
 $form.BackColor = $cBg
 $form.Font = $fMed
@@ -374,7 +417,7 @@ $lblHost.Location = '12,28'; $lblHost.AutoSize = $true; $lblHost.ForeColor = $cI
 $cardHost.Controls.Add($lblHost)
 
 # --- Desk ---
-$cardDesk = New-Card 'Desk' 12 74 880 86
+$cardDesk = New-Card 'Desk' 12 74 880 120
 $lblB = New-Object System.Windows.Forms.Label; $lblB.Text='Bldg'; $lblB.Location='12,34'; $lblB.AutoSize=$true; $cardDesk.Controls.Add($lblB)
 $txtBldg = New-Object System.Windows.Forms.TextBox; $txtBldg.Text='AUR'; $txtBldg.Location='50,31'; $txtBldg.Size='56,25'; $cardDesk.Controls.Add($txtBldg)
 $lblF = New-Object System.Windows.Forms.Label; $lblF.Text='Floor'; $lblF.Location='120,34'; $lblF.AutoSize=$true; $cardDesk.Controls.Add($lblF)
@@ -382,13 +425,18 @@ $cboFloor = New-Object System.Windows.Forms.ComboBox; $cboFloor.Location='160,31
 $lblSd = New-Object System.Windows.Forms.Label; $lblSd.Text='Side'; $lblSd.Location='224,34'; $lblSd.AutoSize=$true; $cardDesk.Controls.Add($lblSd)
 $cboSide = New-Object System.Windows.Forms.ComboBox; $cboSide.Location='258,31'; $cboSide.Size='50,25'; $cboSide.DropDownStyle='DropDownList'; 'N','S'|%{[void]$cboSide.Items.Add($_)}; $cardDesk.Controls.Add($cboSide)
 $lblN = New-Object System.Windows.Forms.Label; $lblN.Text='Number'; $lblN.Location='322,34'; $lblN.AutoSize=$true; $cardDesk.Controls.Add($lblN)
-$txtNum = New-Object System.Windows.Forms.TextBox; $txtNum.Location='378,31'; $txtNum.Size='70,25'; $cardDesk.Controls.Add($txtNum)
-$chkOfc = New-Object System.Windows.Forms.CheckBox; $chkOfc.Text='Office (OFC)'; $chkOfc.Location='462,32'; $chkOfc.AutoSize=$true; $cardDesk.Controls.Add($chkOfc)
-$lblComposed = New-Object System.Windows.Forms.Label; $lblComposed.Text='-'; $lblComposed.Font=$fBig; $lblComposed.ForeColor=$cInk; $lblComposed.Location='600,24'; $lblComposed.AutoSize=$true; $cardDesk.Controls.Add($lblComposed)
-$lblStable = New-Object System.Windows.Forms.Label; $lblStable.Text=''; $lblStable.Font=$fSmall; $lblStable.Location='602,58'; $lblStable.AutoSize=$true; $cardDesk.Controls.Add($lblStable)
+$txtNum = New-Object System.Windows.Forms.TextBox; $txtNum.Location='378,31'; $txtNum.Size='64,25'; $cardDesk.Controls.Add($txtNum)
+$btnPlus1 = New-Object System.Windows.Forms.Button; $btnPlus1.Text='+1'; $btnPlus1.Location='448,30'; $btnPlus1.Size='40,27'; $cardDesk.Controls.Add($btnPlus1)
+$chkOfc = New-Object System.Windows.Forms.CheckBox; $chkOfc.Text='Office (OFC)'; $chkOfc.Location='500,32'; $chkOfc.AutoSize=$true; $cardDesk.Controls.Add($chkOfc)
+# row 2
+$chkAutoInc = New-Object System.Windows.Forms.CheckBox; $chkAutoInc.Text='Auto +1 number after each capture'; $chkAutoInc.Location='12,70'; $chkAutoInc.AutoSize=$true; $chkAutoInc.Checked=$true; $cardDesk.Controls.Add($chkAutoInc)
+$lblComposed = New-Object System.Windows.Forms.Label; $lblComposed.Text='-'; $lblComposed.Font=$fBig; $lblComposed.ForeColor=$cInk; $lblComposed.Location='560,30'; $lblComposed.AutoSize=$true; $cardDesk.Controls.Add($lblComposed)
+$lblStable = New-Object System.Windows.Forms.Label; $lblStable.Text=''; $lblStable.Font=$fSmall; $lblStable.Location='562,72'; $lblStable.AutoSize=$true; $cardDesk.Controls.Add($lblStable)
 
 # --- Currently attached (flow of device cards) ---
-$cardDev = New-Card 'Currently attached' 12 168 880 360
+$cardDev = New-Card 'Currently attached' 12 202 880 360
+$lblReady = New-Object System.Windows.Forms.Label; $lblReady.Text=''; $lblReady.Font=$fHead; $lblReady.Location='600,7'; $lblReady.AutoSize=$true; $cardDev.Controls.Add($lblReady)
+$lblPoll = New-Object System.Windows.Forms.Label; $lblPoll.Text=''; $lblPoll.Font=$fSmall; $lblPoll.ForeColor=$cMuted; $lblPoll.Location='740,9'; $lblPoll.AutoSize=$true; $cardDev.Controls.Add($lblPoll)
 $flow = New-Object System.Windows.Forms.FlowLayoutPanel
 $flow.Location = '10,30'; $flow.Size='858,288'; $flow.AutoScroll=$true; $flow.BackColor=$cCard
 $cardDev.Controls.Add($flow)
@@ -398,7 +446,7 @@ $cardDev.Controls.Add($btnAdd)
 $lblScan = New-Object System.Windows.Forms.Label; $lblScan.Text=''; $lblScan.Location='160,330'; $lblScan.AutoSize=$true; $lblScan.ForeColor=$cMuted; $cardDev.Controls.Add($lblScan)
 
 # --- Actions ---
-$cardAct = New-Card 'Actions' 12 536 880 70
+$cardAct = New-Card 'Actions' 12 570 880 70
 $btnCap = New-Object System.Windows.Forms.Button
 $btnCap.Text='CAPTURE  (F1)'; $btnCap.Location='14,28'; $btnCap.Size='200,30'
 $btnCap.Font=New-Object System.Drawing.Font('Segoe UI',11,[System.Drawing.FontStyle]::Bold)
@@ -411,7 +459,7 @@ $btnPre  = New-Object System.Windows.Forms.Button; $btnPre.Text='Preflight'; $bt
 $btnQuit = New-Object System.Windows.Forms.Button; $btnQuit.Text='Quit'; $btnQuit.Location='788,28'; $btnQuit.Size='80,30'; $cardAct.Controls.Add($btnQuit)
 
 # --- Debug log ---
-$cardLog = New-Card 'Debug log' 12 614 880 210
+$cardLog = New-Card 'Debug log' 12 648 880 210
 $txtLog = New-Object System.Windows.Forms.TextBox
 $txtLog.Multiline=$true; $txtLog.ReadOnly=$true; $txtLog.ScrollBars='Vertical'
 $txtLog.Location='10,30'; $txtLog.Size='858,168'
@@ -421,9 +469,22 @@ $cardLog.Controls.Add($txtLog)
 
 # status bar
 $status = New-Object System.Windows.Forms.StatusStrip
-$slbl = New-Object System.Windows.Forms.ToolStripStatusLabel; $slbl.Spring=$true; $slbl.TextAlign='MiddleLeft'; $slbl.Text='Starting...'
+$status.BackColor=$cCard; $status.ForeColor=$cInk; $status.SizingGrip=$false
+$slbl = New-Object System.Windows.Forms.ToolStripStatusLabel; $slbl.Spring=$true; $slbl.TextAlign='MiddleLeft'; $slbl.Text='Starting...'; $slbl.ForeColor=$cInk
 [void]$status.Items.Add($slbl)
 $form.Controls.Add($status)
+
+# apply dark theme to all plain controls (device cards + dialog style themselves)
+function Style-Controls($parent) {
+    foreach ($c in $parent.Controls) {
+        if     ($c -is [System.Windows.Forms.TextBox])  { if ($c -ne $txtLog) { $c.BackColor=$cField; $c.ForeColor=$cInk; $c.BorderStyle='FixedSingle' } }
+        elseif ($c -is [System.Windows.Forms.ComboBox]) { $c.BackColor=$cField; $c.ForeColor=$cInk; $c.FlatStyle='Flat' }
+        elseif ($c -is [System.Windows.Forms.Button])   { $c.FlatStyle='Flat'; $c.ForeColor=$cInk; $c.BackColor=$cField; $c.FlatAppearance.BorderColor=$cHead }
+        elseif ($c -is [System.Windows.Forms.CheckBox]) { $c.ForeColor=$cInk }
+        elseif ($c -is [System.Windows.Forms.Label])    { if ($c.ForeColor -eq [System.Drawing.SystemColors]::ControlText) { $c.ForeColor=$cInk } }
+        if ($c.Controls.Count) { Style-Controls $c }
+    }
+}
 
 # ============================================================================
 #  DEVICE CARD RENDERING
@@ -431,7 +492,7 @@ $form.Controls.Add($status)
 function New-DeviceCard($row) {
     $p = New-Object System.Windows.Forms.Panel
     $p.Size = New-Object System.Drawing.Size(266,266)
-    $p.BackColor = [System.Drawing.Color]::FromArgb(250,251,252)
+    $p.BackColor = $cCard2
     $p.BorderStyle='FixedSingle'; $p.Margin='6,6,6,6'
 
     $type = New-Object System.Windows.Forms.Label
@@ -460,11 +521,19 @@ function New-DeviceCard($row) {
 
     $btnE = New-Object System.Windows.Forms.Button
     $btnE.Text='Edit'; $btnE.Location='12,196'; $btnE.Size='110,28'
+    $btnE.FlatStyle='Flat'; $btnE.ForeColor=$cInk; $btnE.BackColor=$cField; $btnE.FlatAppearance.BorderColor=$cHead
     $p.Controls.Add($btnE)
 
     $btnS = New-Object System.Windows.Forms.Button
     $btnS.Text='Sources'; $btnS.Location='128,196'; $btnS.Size='110,28'
+    $btnS.FlatStyle='Flat'; $btnS.ForeColor=$cInk; $btnS.BackColor=$cField; $btnS.FlatAppearance.BorderColor=$cHead
     $p.Controls.Add($btnS)
+
+    # confidence/source TIL tooltip on the dot, the source line, and the Sources button
+    $helpTxt = Get-ConfidenceHelp
+    $tt.SetToolTip($dot, $helpTxt)
+    $tt.SetToolTip($src, $helpTxt)
+    $tt.SetToolTip($btnS, $helpTxt)
 
     $btnE.Add_Click({
         $r = $btnE.Tag
@@ -505,12 +574,13 @@ function Refresh-CardVisual($row) {
 function Show-EditDialog($model, $st) {
     $d = New-Object System.Windows.Forms.Form
     $d.Text='Edit device'; $d.Size='340,210'; $d.StartPosition='CenterParent'; $d.FormBorderStyle='FixedDialog'; $d.MaximizeBox=$false; $d.MinimizeBox=$false
-    $l1=New-Object System.Windows.Forms.Label; $l1.Text='Model'; $l1.Location='16,18'; $l1.AutoSize=$true; $d.Controls.Add($l1)
-    $t1=New-Object System.Windows.Forms.TextBox; $t1.Text=$model; $t1.Location='16,40'; $t1.Size='290,25'; $d.Controls.Add($t1)
-    $l2=New-Object System.Windows.Forms.Label; $l2.Text='Service Tag (what is physically at this desk)'; $l2.Location='16,74'; $l2.AutoSize=$true; $d.Controls.Add($l2)
-    $t2=New-Object System.Windows.Forms.TextBox; $t2.Text=$st; $t2.Location='16,96'; $t2.Size='290,25'; $t2.CharacterCasing='Upper'; $d.Controls.Add($t2)
-    $ok=New-Object System.Windows.Forms.Button; $ok.Text='Save'; $ok.Location='130,134'; $ok.Size='80,28'; $ok.DialogResult='OK'; $d.Controls.Add($ok)
-    $cn=New-Object System.Windows.Forms.Button; $cn.Text='Cancel'; $cn.Location='226,134'; $cn.Size='80,28'; $cn.DialogResult='Cancel'; $d.Controls.Add($cn)
+    $d.BackColor=$cCard; $d.ForeColor=$cInk; $d.Font=$fMed
+    $l1=New-Object System.Windows.Forms.Label; $l1.Text='Model'; $l1.Location='16,18'; $l1.AutoSize=$true; $l1.ForeColor=$cInk; $d.Controls.Add($l1)
+    $t1=New-Object System.Windows.Forms.TextBox; $t1.Text=$model; $t1.Location='16,40'; $t1.Size='290,25'; $t1.BackColor=$cField; $t1.ForeColor=$cInk; $t1.BorderStyle='FixedSingle'; $d.Controls.Add($t1)
+    $l2=New-Object System.Windows.Forms.Label; $l2.Text='Service Tag (what is physically at this desk)'; $l2.Location='16,74'; $l2.AutoSize=$true; $l2.ForeColor=$cInk; $d.Controls.Add($l2)
+    $t2=New-Object System.Windows.Forms.TextBox; $t2.Text=$st; $t2.Location='16,96'; $t2.Size='290,25'; $t2.CharacterCasing='Upper'; $t2.BackColor=$cField; $t2.ForeColor=$cInk; $t2.BorderStyle='FixedSingle'; $d.Controls.Add($t2)
+    $ok=New-Object System.Windows.Forms.Button; $ok.Text='Save'; $ok.Location='130,134'; $ok.Size='80,28'; $ok.DialogResult='OK'; $ok.FlatStyle='Flat'; $ok.BackColor=$cAccent; $ok.ForeColor=[System.Drawing.Color]::White; $d.Controls.Add($ok)
+    $cn=New-Object System.Windows.Forms.Button; $cn.Text='Cancel'; $cn.Location='226,134'; $cn.Size='80,28'; $cn.DialogResult='Cancel'; $cn.FlatStyle='Flat'; $cn.BackColor=$cField; $cn.ForeColor=$cInk; $d.Controls.Add($cn)
     $d.AcceptButton=$ok; $d.CancelButton=$cn
     if ($d.ShowDialog() -eq 'OK') { return @{ Model=$t1.Text.Trim(); ST=$t2.Text.Trim() } }
     return $null
@@ -605,7 +675,15 @@ $btnAdd.Add_Click({
     }
 })
 
-$btnCap.Add_Click({ [void](Write-CaptureRows 'manual') })
+$btnPlus1.Add_Click({ Step-DeskNumber })
+
+function Invoke-ManualCapture {
+    if (Write-CaptureRows 'manual') {
+        $Script:LastAutoSig = Get-DeviceSignature   # don't let auto-capture re-fire on the same setup
+        if ($chkAutoInc.Checked) { Step-DeskNumber }
+    }
+}
+$btnCap.Add_Click({ Invoke-ManualCapture })
 $btnOpen.Add_Click({ if (Test-Path $CsvPath) { Start-Process $CsvPath } else { [void][System.Windows.Forms.MessageBox]::Show('No CSV yet - capture a desk first.','Open CSV') } })
 $btnQuit.Add_Click({ $form.Close() })
 
@@ -653,7 +731,7 @@ $cboFloor.Add_SelectedIndexChanged($composeHandler); $cboSide.Add_SelectedIndexC
 # F-keys
 $form.KeyPreview = $true
 $form.Add_KeyDown({
-    if ($_.KeyCode -eq 'F1') { [void](Write-CaptureRows 'manual'); $_.Handled=$true }
+    if ($_.KeyCode -eq 'F1') { Invoke-ManualCapture; $_.Handled=$true }
     elseif ($_.KeyCode -eq 'F3') { $txtNum.Focus(); $txtNum.SelectAll(); $_.Handled=$true }
 })
 
@@ -671,24 +749,40 @@ $timer.Add_Tick({
         $joined = ($tail -join "`r`n")
         if ($txtLog.Text -ne $joined) { $txtLog.Text=$joined; $txtLog.SelectionStart=$txtLog.Text.Length; $txtLog.ScrollToCaret() }
 
-        # stable indicator
+        # stable indicator + readiness badge
         $stab = [math]::Round($sync.StableSeconds,1)
-        if ($sync.StableSeconds -ge $StableThresholdSec) { $lblStable.Text="stable OK ($stab s)"; $lblStable.ForeColor=$cGreen }
-        else { $lblStable.Text="settling ($stab s)"; $lblStable.ForeColor=$cMuted }
+        if ($sync.StableSeconds -ge $StableThresholdSec) {
+            $lblStable.Text="stable OK ($stab s)"; $lblStable.ForeColor=$cGreen
+            $lblReady.Text='READY'; $lblReady.ForeColor=$cGreen
+        } else {
+            $lblStable.Text="settling ($stab s)"; $lblStable.ForeColor=$cMuted
+            $lblReady.Text='SCANNING...'; $lblReady.ForeColor=$cYellow
+        }
+
+        # next-poll countdown (devices can take 5-10s to fully appear; this shows the next refresh)
+        if ($sync.NextScanAt) {
+            $rem = ($sync.NextScanAt - (Get-Date)).TotalSeconds
+            if ($rem -lt 0) { $rem = 0 }
+            $lblPoll.Text = ("next scan in {0:N1}s" -f $rem)
+        } else { $lblPoll.Text='' }
 
         $lblScan.Text = "scan {0}  |  dock present: {1}  |  monitors: {2}" -f $(if($sync.LastScan){$sync.LastScan.ToString('HH:mm:ss')}else{'-'}), $sync.DockPresent, $sync.MonitorCount
 
-        # auto-capture
+        # auto-capture: fire once per physical setup (gated on device signature, not just the label,
+        # so the Auto +1 number bump can't cause repeated captures of the same desk)
         if ($chkAuto.Checked -and $sync.StableSeconds -ge $StableThresholdSec -and (Test-DeskValid) -and $Script:Rows.Count -gt 0) {
-            $lbl = Compose-DeskLabel
-            if ($lbl -and $lbl -ne $Script:LastAutoLbl) {
-                if (Write-CaptureRows 'auto') { $Script:LastAutoLbl = $lbl }
+            $sig = Get-DeviceSignature
+            if ($sig -and $sig -ne $Script:LastAutoSig) {
+                if (Write-CaptureRows 'auto') {
+                    $Script:LastAutoSig = $sig
+                    if ($chkAutoInc.Checked) { Step-DeskNumber }
+                }
             }
         }
 
-        if ((Get-Date) -lt $Script:ToastUntil) { $slbl.BackColor=[System.Drawing.Color]::FromArgb(200,235,200) }
+        if ((Get-Date) -lt $Script:ToastUntil) { $status.BackColor=[System.Drawing.Color]::FromArgb(30,100,55) }
         else {
-            $slbl.BackColor=[System.Drawing.Color]::Transparent
+            $status.BackColor=$cCard
             $ddpm = if ($sync.DDPMInstalled) {'LogSrc:OK'} else {'LogSrc:MISSING'}
             $slbl.Text = "$ddpm  |  CSV: $CsvPath"
         }
@@ -714,5 +808,9 @@ $form.Add_FormClosing({
     try { $psBg.EndInvoke($bgHandle) } catch {}
     try { $runspace.Close() } catch {}
 })
+
+# apply dark theme, then make the primary Capture button a solid blue accent
+Style-Controls $form
+$btnCap.FlatStyle='Flat'; $btnCap.BackColor=$cAccent; $btnCap.ForeColor=[System.Drawing.Color]::White; $btnCap.FlatAppearance.BorderColor=$cAccent
 
 [void]$form.ShowDialog()
