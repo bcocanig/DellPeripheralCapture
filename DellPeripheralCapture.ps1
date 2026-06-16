@@ -23,8 +23,9 @@ $CsvPath     = Join-Path $BaseDir 'inventory.csv'
 $LogPath     = Join-Path $BaseDir ("session-log-{0:yyyyMMdd-HHmmss}.txt" -f (Get-Date))
 
 $StableThresholdSec = 3      # device set must hold this long before "stable"
-$ScanIntervalMs     = 1200   # background scan cadence
-$UiTickMs           = 400    # UI refresh cadence
+$ScanIntervalMs     = 4000   # background scan cadence (lower overhead; countdown shows next poll)
+$UiTickMs           = 500    # UI refresh cadence (cheap; only reads shared state)
+$LogTailLines       = 4000   # only read the tail of each Dell log (dock events are always recent)
 
 # Dock ST log sources, in scan order. NOTE: DDPM 2.3+ HASHES the dock ServiceTag
 # (stored as "(HASH)abc..."), which fails our [A-Z0-9]{plaintext} match and is
@@ -54,6 +55,7 @@ $sync = [hashtable]::Synchronized(@{
     DockPresent     = $false
     MonitorCount    = 0
     StableSeconds   = 0.0
+    StableAt        = $null
     LastScan        = $null
     NextScanAt      = $null
     DDPMInstalled   = $false
@@ -67,6 +69,7 @@ $sync = [hashtable]::Synchronized(@{
     Conf            = @{ DCM=$CONF_DCM; FRESH=$CONF_FRESH; WMIMON=$CONF_WMIMON; WAITING=$CONF_WAITING }
     StableThresh    = $StableThresholdSec
     ScanIntervalMs  = $ScanIntervalMs
+    LogTailLines    = $LogTailLines
 })
 
 function Add-Log {
@@ -126,7 +129,9 @@ $worker = {
         $events = @()
         foreach ($f in $files) {
             $lines = $null
-            try { $lines = Get-Content $f.FullName -ErrorAction Stop } catch { continue }
+            # Only read the tail - dock connect/disconnect events are always recent, and these
+            # logs can grow to multiple MB. Reading the whole file each change was the overhead.
+            try { $lines = Get-Content $f.FullName -Tail $sync.LogTailLines -ErrorAction Stop } catch { continue }
             $ts = [datetime]::MinValue
             foreach ($l in $lines) {
                 if ($l -match '^(\d{4})\.(\d{2})\.(\d{2}) (\d{2}):(\d{2}):(\d{2})') {
@@ -152,19 +157,21 @@ $worker = {
 
     function Get-DcmDockTag {
         # Dell Command | Monitor live WMI. Rank-1 dock source when present.
+        # Enumerate the (slow) class list ONCE and cache which classes look dock-related.
         if (-not $script:dcmChecked) {
             $script:dcmChecked = $true
+            $script:dcmDockClasses = @()
             try {
-                $null = Get-CimClass -Namespace root\dcim\sysman -ErrorAction Stop
+                $allClasses = Get-CimClass -Namespace root\dcim\sysman -ErrorAction Stop
                 $sync.DcmAvailable = $true
-                WLog INFO "DCM namespace root\dcim\sysman available"
+                $script:dcmDockClasses = @($allClasses | Where-Object { $_.CimClassName -match 'Dock' } | ForEach-Object { $_.CimClassName })
+                WLog INFO "DCM available; dock classes: $($script:dcmDockClasses.Count)"
             } catch { $sync.DcmAvailable = $false }
         }
-        if (-not $sync.DcmAvailable) { return $null }
+        if (-not $sync.DcmAvailable -or -not $script:dcmDockClasses.Count) { return $null }
         try {
-            $classes = Get-CimClass -Namespace root\dcim\sysman -ErrorAction SilentlyContinue |
-                       Where-Object { $_.CimClassName -match 'Dock' }
-            foreach ($c in $classes) {
+            foreach ($cn in $script:dcmDockClasses) {
+                $c = @{ CimClassName = $cn }
                 $inst = Get-CimInstance -Namespace root\dcim\sysman -ClassName $c.CimClassName -ErrorAction SilentlyContinue
                 foreach ($i in $inst) {
                     foreach ($prop in 'ServiceTag','Tag','SerialNumber') {
@@ -261,6 +268,7 @@ $worker = {
             # stability: signature of identities + STs + presence
             $sig = ($devices | Sort-Object Id | ForEach-Object { "$($_.Id)=$($_.ServiceTag)" }) -join '|'
             if ($sig -ne $script:lastSig) { $script:lastSig = $sig; $script:stableAt = Get-Date }
+            $sync.StableAt = $script:stableAt
             $sync.StableSeconds = ((Get-Date) - $script:stableAt).TotalSeconds
 
             $sync.Devices      = $devices
@@ -324,6 +332,9 @@ $Script:LastAutoSig  = ''     # device signature at last auto-capture (prevents 
 $Script:ManualSeq    = 0
 $Script:ToastUntil   = Get-Date
 $Script:CardIdsShown = ''
+$Script:UndoSnapshot = $null   # CSV content before last capture ($null = file did not exist)
+$Script:UndoLabel    = ''      # desk label of last capture (for the Undo button text)
+$Script:CsvHeader    = 'Timestamp,DeskLabel,Building,Floor,Side,DeskNumber,IsOffice,DeviceType,Model,ServiceTag,Confidence,Source,Manual,Warning,Hostname,Tech'
 
 # shared ToolTip for the confidence/source TIL
 $tt = New-Object System.Windows.Forms.ToolTip
@@ -415,6 +426,8 @@ $lblHost = New-Object System.Windows.Forms.Label
 $lblHost.Text = "$HostName    ST: $HostST    $HostModel"
 $lblHost.Location = '12,28'; $lblHost.AutoSize = $true; $lblHost.ForeColor = $cInk
 $cardHost.Controls.Add($lblHost)
+$lblTech = New-Object System.Windows.Forms.Label; $lblTech.Text='Tech name'; $lblTech.Location='600,28'; $lblTech.AutoSize=$true; $cardHost.Controls.Add($lblTech)
+$txtTech = New-Object System.Windows.Forms.TextBox; $txtTech.Text=$env:USERNAME; $txtTech.Location='672,25'; $txtTech.Size='196,25'; $cardHost.Controls.Add($txtTech)
 
 # --- Desk ---
 $cardDesk = New-Card 'Desk' 12 74 880 120
@@ -430,8 +443,10 @@ $btnPlus1 = New-Object System.Windows.Forms.Button; $btnPlus1.Text='+1'; $btnPlu
 $chkOfc = New-Object System.Windows.Forms.CheckBox; $chkOfc.Text='Office (OFC)'; $chkOfc.Location='500,32'; $chkOfc.AutoSize=$true; $cardDesk.Controls.Add($chkOfc)
 # row 2
 $chkAutoInc = New-Object System.Windows.Forms.CheckBox; $chkAutoInc.Text='Auto +1 number after each capture'; $chkAutoInc.Location='12,70'; $chkAutoInc.AutoSize=$true; $chkAutoInc.Checked=$true; $cardDesk.Controls.Add($chkAutoInc)
-$lblComposed = New-Object System.Windows.Forms.Label; $lblComposed.Text='-'; $lblComposed.Font=$fBig; $lblComposed.ForeColor=$cInk; $lblComposed.Location='560,30'; $lblComposed.AutoSize=$true; $cardDesk.Controls.Add($lblComposed)
-$lblStable = New-Object System.Windows.Forms.Label; $lblStable.Text=''; $lblStable.Font=$fSmall; $lblStable.Location='562,72'; $lblStable.AutoSize=$true; $cardDesk.Controls.Add($lblStable)
+# composed label area (right side; clear of the Office checkbox to avoid overlap)
+$lblComposedCap = New-Object System.Windows.Forms.Label; $lblComposedCap.Text='THIS DESK'; $lblComposedCap.Font=$fSmall; $lblComposedCap.ForeColor=$cMuted; $lblComposedCap.Location='648,18'; $lblComposedCap.AutoSize=$true; $cardDesk.Controls.Add($lblComposedCap)
+$lblComposed = New-Object System.Windows.Forms.Label; $lblComposed.Text='-'; $lblComposed.Font=$fBig; $lblComposed.ForeColor=$cInk; $lblComposed.Location='648,36'; $lblComposed.AutoSize=$true; $cardDesk.Controls.Add($lblComposed)
+$lblStable = New-Object System.Windows.Forms.Label; $lblStable.Text=''; $lblStable.Font=$fSmall; $lblStable.Location='650,78'; $lblStable.AutoSize=$true; $cardDesk.Controls.Add($lblStable)
 
 # --- Currently attached (flow of device cards) ---
 $cardDev = New-Card 'Currently attached' 12 202 880 360
@@ -448,21 +463,30 @@ $lblScan = New-Object System.Windows.Forms.Label; $lblScan.Text=''; $lblScan.Loc
 # --- Actions ---
 $cardAct = New-Card 'Actions' 12 570 880 70
 $btnCap = New-Object System.Windows.Forms.Button
-$btnCap.Text='CAPTURE  (F1)'; $btnCap.Location='14,28'; $btnCap.Size='200,30'
+$btnCap.Text='CAPTURE  (F1)'; $btnCap.Location='14,28'; $btnCap.Size='180,30'
 $btnCap.Font=New-Object System.Drawing.Font('Segoe UI',11,[System.Drawing.FontStyle]::Bold)
-$btnCap.BackColor=[System.Drawing.Color]::FromArgb(190,230,195)
 $cardAct.Controls.Add($btnCap)
-$chkAuto = New-Object System.Windows.Forms.CheckBox; $chkAuto.Text='Auto-capture when stable'; $chkAuto.Location='230,34'; $chkAuto.AutoSize=$true; $cardAct.Controls.Add($chkAuto)
-$btnOpen = New-Object System.Windows.Forms.Button; $btnOpen.Text='Open CSV'; $btnOpen.Location='470,28'; $btnOpen.Size='100,30'; $cardAct.Controls.Add($btnOpen)
-$btnDiag = New-Object System.Windows.Forms.Button; $btnDiag.Text='Diagnose'; $btnDiag.Location='576,28'; $btnDiag.Size='100,30'; $cardAct.Controls.Add($btnDiag)
-$btnPre  = New-Object System.Windows.Forms.Button; $btnPre.Text='Preflight'; $btnPre.Location='682,28'; $btnPre.Size='100,30'; $cardAct.Controls.Add($btnPre)
-$btnQuit = New-Object System.Windows.Forms.Button; $btnQuit.Text='Quit'; $btnQuit.Location='788,28'; $btnQuit.Size='80,30'; $cardAct.Controls.Add($btnQuit)
+$chkAuto = New-Object System.Windows.Forms.CheckBox; $chkAuto.Text='Auto-capture when stable'; $chkAuto.Location='204,34'; $chkAuto.AutoSize=$true; $cardAct.Controls.Add($chkAuto)
+$btnUndo = New-Object System.Windows.Forms.Button; $btnUndo.Text='Undo last'; $btnUndo.Location='398,28'; $btnUndo.Size='96,30'; $btnUndo.Enabled=$false; $cardAct.Controls.Add($btnUndo)
+$btnOpen = New-Object System.Windows.Forms.Button; $btnOpen.Text='Open CSV'; $btnOpen.Location='498,28'; $btnOpen.Size='92,30'; $cardAct.Controls.Add($btnOpen)
+$btnDiag = New-Object System.Windows.Forms.Button; $btnDiag.Text='Diagnose'; $btnDiag.Location='594,28'; $btnDiag.Size='92,30'; $cardAct.Controls.Add($btnDiag)
+$btnPre  = New-Object System.Windows.Forms.Button; $btnPre.Text='Preflight'; $btnPre.Location='690,28'; $btnPre.Size='92,30'; $cardAct.Controls.Add($btnPre)
+$btnQuit = New-Object System.Windows.Forms.Button; $btnQuit.Text='Quit'; $btnQuit.Location='786,28'; $btnQuit.Size='82,30'; $cardAct.Controls.Add($btnQuit)
+$lblSession = New-Object System.Windows.Forms.Label; $lblSession.Text='Captured: 0 desks / 0 devices'; $lblSession.Font=$fHead; $lblSession.ForeColor=$cHead; $lblSession.Location='628,9'; $lblSession.AutoSize=$true; $cardAct.Controls.Add($lblSession)
+
+# --- History (this run) ---
+$cardHist = New-Card 'History (this run)' 12 648 300 210
+$lstHist = New-Object System.Windows.Forms.ListBox
+$lstHist.Location='10,30'; $lstHist.Size='280,168'
+$lstHist.BackColor=[System.Drawing.Color]::FromArgb(28,31,37); $lstHist.ForeColor=$cInk; $lstHist.BorderStyle='FixedSingle'
+$lstHist.Font=New-Object System.Drawing.Font('Consolas',9)
+$cardHist.Controls.Add($lstHist)
 
 # --- Debug log ---
-$cardLog = New-Card 'Debug log' 12 648 880 210
+$cardLog = New-Card 'Debug log' 320 648 572 210
 $txtLog = New-Object System.Windows.Forms.TextBox
 $txtLog.Multiline=$true; $txtLog.ReadOnly=$true; $txtLog.ScrollBars='Vertical'
-$txtLog.Location='10,30'; $txtLog.Size='858,168'
+$txtLog.Location='10,30'; $txtLog.Size='550,168'
 $txtLog.BackColor=[System.Drawing.Color]::FromArgb(24,26,30); $txtLog.ForeColor=[System.Drawing.Color]::FromArgb(180,230,180)
 $txtLog.Font=New-Object System.Drawing.Font('Consolas',9)
 $cardLog.Controls.Add($txtLog)
@@ -495,12 +519,17 @@ function New-DeviceCard($row) {
     $p.BackColor = $cCard2
     $p.BorderStyle='FixedSingle'; $p.Margin='6,6,6,6'
 
+    # confidence accent bar across the top (at-a-glance color)
+    $bar = New-Object System.Windows.Forms.Panel
+    $bar.Location='0,0'; $bar.Size='266,6'
+    $p.Controls.Add($bar)
+
     $type = New-Object System.Windows.Forms.Label
-    $type.Text = $row.DeviceType.ToUpper(); $type.Font=$fHead; $type.ForeColor=$cHead; $type.Location='10,8'; $type.AutoSize=$true
+    $type.Text = $row.DeviceType.ToUpper(); $type.Font=$fHead; $type.ForeColor=$cHead; $type.Location='10,14'; $type.AutoSize=$true
     $p.Controls.Add($type)
 
     $dot = New-Object System.Windows.Forms.Panel
-    $dot.Size='16,16'; $dot.Location='234,10'
+    $dot.Size='16,16'; $dot.Location='234,16'
     $p.Controls.Add($dot)
 
     $mdl = New-Object System.Windows.Forms.Label
@@ -529,8 +558,9 @@ function New-DeviceCard($row) {
     $btnS.FlatStyle='Flat'; $btnS.ForeColor=$cInk; $btnS.BackColor=$cField; $btnS.FlatAppearance.BorderColor=$cHead
     $p.Controls.Add($btnS)
 
-    # confidence/source TIL tooltip on the dot, the source line, and the Sources button
+    # confidence/source TIL tooltip on the bar, dot, the source line, and the Sources button
     $helpTxt = Get-ConfidenceHelp
+    $tt.SetToolTip($bar, $helpTxt)
     $tt.SetToolTip($dot, $helpTxt)
     $tt.SetToolTip($src, $helpTxt)
     $tt.SetToolTip($btnS, $helpTxt)
@@ -555,7 +585,7 @@ function New-DeviceCard($row) {
         [void][System.Windows.Forms.MessageBox]::Show("Candidates for $($r.DeviceType) $($r.Model):`n`n$lines`n`nWinner = highest confidence.", 'Source comparison')
     }.GetNewClosure())
 
-    $row.Ctl = @{ Panel=$p; Dot=$dot; Model=$mdl; ST=$st; Warn=$warn; Src=$src; BtnE=$btnE; BtnS=$btnS }
+    $row.Ctl = @{ Panel=$p; Bar=$bar; Dot=$dot; Model=$mdl; ST=$st; Warn=$warn; Src=$src; BtnE=$btnE; BtnS=$btnS }
     $btnE.Tag = $row; $btnS.Tag = $row
     Refresh-CardVisual $row
     return $p
@@ -565,7 +595,9 @@ function Refresh-CardVisual($row) {
     if (-not $row.Ctl) { return }
     $row.Ctl.Model.Text = $row.Model
     $row.Ctl.ST.Text    = $row.ServiceTag
-    $row.Ctl.Dot.BackColor = (New-ConfColor $row.Confidence)
+    $cc = New-ConfColor $row.Confidence
+    $row.Ctl.Dot.BackColor = $cc
+    $row.Ctl.Bar.BackColor = $cc
     $row.Ctl.Warn.Text  = if ($row.Warning) { "(!) $($row.Warning)" } else { '' }
     $man = if ($row.IsManual) { '  [MANUAL]' } else { '' }
     $row.Ctl.Src.Text   = ("conf {0}  |  {1}{2}" -f $row.Confidence, $row.Source, $man)
@@ -617,14 +649,40 @@ function Sync-DeviceRows {
     foreach ($r in $toRemove) { $Script:Rows.Remove($r) }
 
     # rebuild flow only when the set of ids changes
-    $ids = (($Script:Rows | ForEach-Object { $_.Id }) -join ',')
+    $ids = if ($Script:Rows.Count) { (($Script:Rows | ForEach-Object { $_.Id }) -join ',') } else { 'EMPTY' }
     if ($ids -ne $Script:CardIdsShown) {
         $flow.Controls.Clear()
-        foreach ($r in $Script:Rows) { [void]$flow.Controls.Add((New-DeviceCard $r)) }
+        if ($Script:Rows.Count -eq 0) {
+            $ph = New-Object System.Windows.Forms.Label
+            $ph.Text = "No Dell devices detected yet." + [Environment]::NewLine + "Plug this laptop into the desk's dock - the dock and monitors appear within about 10 seconds (watch the countdown)."
+            $ph.Font = $fMed; $ph.ForeColor = $cMuted; $ph.Size = '760,80'; $ph.Location='8,20'
+            [void]$flow.Controls.Add($ph)
+        } else {
+            foreach ($r in $Script:Rows) { [void]$flow.Controls.Add((New-DeviceCard $r)) }
+        }
         $Script:CardIdsShown = $ids
     } else {
         foreach ($r in $Script:Rows) { Refresh-CardVisual $r }
     }
+}
+
+function Get-CsvDataLines {
+    if (-not (Test-Path $CsvPath)) { return @() }
+    $all = @(Get-Content -LiteralPath $CsvPath -ErrorAction SilentlyContinue)
+    if ($all.Count -le 1) { return @() }
+    return @($all[1..($all.Count-1)] | Where-Object { $_.Trim() })
+}
+
+function Get-LineDeskLabel($line) {
+    $m = [regex]::Match($line, '^"[^"]*","([^"]*)"')
+    if ($m.Success) { return $m.Groups[1].Value } else { return '' }
+}
+
+function Update-SessionCounts {
+    $data = Get-CsvDataLines
+    $rows = $data.Count
+    $desks = @($data | ForEach-Object { Get-LineDeskLabel $_ } | Select-Object -Unique).Count
+    $lblSession.Text = "Captured: $desks desks / $rows devices"
 }
 
 function Write-CaptureRows([string]$reason) {
@@ -637,25 +695,61 @@ function Write-CaptureRows([string]$reason) {
         $r = [System.Windows.Forms.MessageBox]::Show('No devices detected. Capture empty row anyway?','No devices','YesNo','Question')
         if ($r -ne 'Yes') { return $false }
     }
-    if (-not (Test-Path $CsvPath)) {
-        Set-Content -LiteralPath $CsvPath -Encoding UTF8 -Value 'Timestamp,DeskLabel,Building,Floor,Side,DeskNumber,IsOffice,DeviceType,Model,ServiceTag,Confidence,Source,Manual,Warning,Hostname,Tech'
+
+    # snapshot the whole CSV first so Undo can restore the exact prior state (incl. any overwrite)
+    $Script:UndoSnapshot = if (Test-Path $CsvPath) { [System.IO.File]::ReadAllText($CsvPath) } else { $null }
+
+    # keep existing rows EXCEPT ones for this same desk label (recapture overwrites)
+    $existing = Get-CsvDataLines
+    $kept = @(); $overwrote=$false
+    foreach ($line in $existing) {
+        if ((Get-LineDeskLabel $line) -eq $label) { $overwrote=$true } else { $kept += $line }
     }
+
     $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     $bldg=$txtBldg.Text.Trim().ToUpper(); $fl=$cboFloor.Text.Trim(); $sd=$cboSide.Text.Trim().ToUpper(); $nm=$txtNum.Text.Trim()
     $ofc = if ($chkOfc.Checked) {'Y'} else {'N'}
-    $tech = $env:USERNAME
-    $n=0
+    $tech = $txtTech.Text.Trim(); if (-not $tech) { $tech = $env:USERNAME }
+    $newRows = @(); $n=0
     foreach ($r in $Script:Rows) {
         $man = if ($r.IsManual) {'Y'} else {'N'}
-        $line = '"{0}","{1}","{2}","{3}","{4}","{5}","{6}","{7}","{8}","{9}","{10}","{11}","{12}","{13}","{14}","{15}"' -f `
-            $ts,$label,$bldg,$fl,$sd,$nm,$ofc,$r.DeviceType,$r.Model,$r.ServiceTag,$r.Confidence,$r.Source,$man,$r.Warning,$HostName,$tech
-        Add-Content -LiteralPath $CsvPath -Value $line -Encoding UTF8
+        $newRows += ('"{0}","{1}","{2}","{3}","{4}","{5}","{6}","{7}","{8}","{9}","{10}","{11}","{12}","{13}","{14}","{15}"' -f `
+            $ts,$label,$bldg,$fl,$sd,$nm,$ofc,$r.DeviceType,$r.Model,$r.ServiceTag,$r.Confidence,$r.Source,$man,$r.Warning,$HostName,$tech)
         $n++
     }
-    Add-Log INFO "Captured $label ($n rows, $reason)"
+
+    Set-Content -LiteralPath $CsvPath -Encoding UTF8 -Value (@($Script:CsvHeader) + $kept + $newRows)
+
+    $Script:UndoLabel = $label
+    $btnUndo.Enabled = $true; $btnUndo.Text = "Undo $label"
+    Update-SessionCounts
+
+    # history strip (newest at top)
+    $ow = if ($overwrote) { ' [overwrote]' } else { '' }
+    [void]$lstHist.Items.Insert(0, ("{0}  {1}  ({2} dev){3}" -f (Get-Date -Format 'HH:mm'), $label, $n, $ow))
+
+    Add-Log INFO "Captured $label ($n rows, $reason)$(if($overwrote){' [overwrote prior]'})"
     $Script:ToastUntil = (Get-Date).AddSeconds(4)
-    $slbl.Text = "Captured $label  ($n devices)"
+    $slbl.Text = "Captured $label  ($n devices)$(if($overwrote){' - overwrote prior'})"
     return $true
+}
+
+function Undo-LastCapture {
+    if (-not $btnUndo.Enabled) { return }
+    # restore the exact pre-capture CSV state
+    if ($null -eq $Script:UndoSnapshot) {
+        if (Test-Path $CsvPath) { Remove-Item -LiteralPath $CsvPath -Force -ErrorAction SilentlyContinue }
+    } else {
+        [System.IO.File]::WriteAllText($CsvPath, $Script:UndoSnapshot)
+    }
+    if ($lstHist.Items.Count) { $lstHist.Items.RemoveAt(0) }
+    Update-SessionCounts
+    Add-Log INFO "Undo: reverted capture of $($Script:UndoLabel)"
+    $slbl.Text = "Undid $($Script:UndoLabel)"
+    $Script:ToastUntil = (Get-Date).AddSeconds(4)
+    # single-level undo
+    $Script:UndoSnapshot = $null; $Script:UndoLabel=''
+    $btnUndo.Enabled = $false; $btnUndo.Text = 'Undo last'
 }
 
 # ============================================================================
@@ -676,6 +770,8 @@ $btnAdd.Add_Click({
 })
 
 $btnPlus1.Add_Click({ Step-DeskNumber })
+# Enter in the number box = capture this desk (fast one-handed flow)
+$txtNum.Add_KeyDown({ if ($_.KeyCode -eq 'Enter') { Invoke-ManualCapture; $_.SuppressKeyPress=$true } })
 
 function Invoke-ManualCapture {
     if (Write-CaptureRows 'manual') {
@@ -684,6 +780,7 @@ function Invoke-ManualCapture {
     }
 }
 $btnCap.Add_Click({ Invoke-ManualCapture })
+$btnUndo.Add_Click({ Undo-LastCapture })
 $btnOpen.Add_Click({ if (Test-Path $CsvPath) { Start-Process $CsvPath } else { [void][System.Windows.Forms.MessageBox]::Show('No CSV yet - capture a desk first.','Open CSV') } })
 $btnQuit.Add_Click({ $form.Close() })
 
@@ -704,22 +801,39 @@ $btnPre.Add_Click({ Run-Preflight $true })
 
 function Run-Preflight($showBox) {
     $checks = New-Object System.Collections.ArrayList
-    # DDPM logs
-    $ddpm = $false; foreach ($p in $DockLogPatterns) { if (@(Get-ChildItem $p -ErrorAction SilentlyContinue).Count) { $ddpm=$true } }
-    [void]$checks.Add(@{ N='Dell dock log source (TechHub/DDPM)'; OK=$ddpm })
-    # DCM
-    [void]$checks.Add(@{ N='Dell Command|Monitor WMI (optional)'; OK=$sync.DcmAvailable })
-    # WmiMonitorID
-    $wmiOk=$false; try { $null=Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID -ErrorAction Stop; $wmiOk=$true } catch {}
-    [void]$checks.Add(@{ N='WmiMonitorID query'; OK=$wmiOk })
-    # CSV writable
-    $csvOk=$false; try { $t=Join-Path $BaseDir '.wtest'; Set-Content $t 'x' -ErrorAction Stop; Remove-Item $t -ErrorAction SilentlyContinue; $csvOk=$true } catch {}
-    [void]$checks.Add(@{ N='Output folder writable'; OK=$csvOk })
 
-    foreach ($c in $checks) { Add-Log $(if($c.OK){'OK'}else{'WARN'}) ("preflight: {0} = {1}" -f $c.N, $(if($c.OK){'PASS'}else{'FAIL'})) }
+    $ddpm = $false; foreach ($p in $DockLogPatterns) { if (@(Get-ChildItem $p -ErrorAction SilentlyContinue).Count) { $ddpm=$true } }
+    [void]$checks.Add(@{ N='Dell dock log source (TechHub / DDPM)'; OK=$ddpm; Sev='CRITICAL for docks';
+        Fix='Install Dell Display & Peripheral Manager (DDPM) or Dell TechHub from dell.com/support/home (search your model > Drivers). Then plug the dock in once so it logs a connect event. Monitors still capture without it.' })
+
+    [void]$checks.Add(@{ N='Dell Command | Monitor WMI'; OK=$sync.DcmAvailable; Sev='OPTIONAL';
+        Fix='Optional higher-confidence live dock read. Install "Dell Command | Monitor" from dell.com/support. Minor impact if missing - we fall back to the log files, which work fine.' })
+
+    $wmiOk=$false; try { $null=Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID -ErrorAction Stop; $wmiOk=$true } catch {}
+    [void]$checks.Add(@{ N='WmiMonitorID query (monitor tags)'; OK=$wmiOk; Sev='CRITICAL for monitors';
+        Fix='This is a built-in Windows WMI class. If it fails: ensure the "Windows Management Instrumentation" service is running, and that you are on Windows 10/11. Without it, monitor Service Tags cannot be read.' })
+
+    $csvOk=$false; try { $t=Join-Path $BaseDir '.wtest'; Set-Content $t 'x' -ErrorAction Stop; Remove-Item $t -ErrorAction SilentlyContinue; $csvOk=$true } catch {}
+    [void]$checks.Add(@{ N='Output folder writable'; OK=$csvOk; Sev='CRITICAL';
+        Fix="Cannot write to $BaseDir. Copy the tool to a writable location (e.g. your Desktop) and run it there, or check folder permissions. Captures cannot be saved otherwise." })
+
+    foreach ($c in $checks) { Add-Log $(if($c.OK){'OK'}else{'WARN'}) ("preflight: {0} = {1}" -f $c.N, $(if($c.OK){'PASS'}else{"FAIL ($($c.Sev))"})) }
+
     if ($showBox) {
-        $txt = ($checks | ForEach-Object { "{0}  {1}" -f $(if($_.OK){'[PASS]'}else{'[FAIL]'}), $_.N }) -join "`n"
-        [void][System.Windows.Forms.MessageBox]::Show($txt,'Preflight self-test')
+        $sb = New-Object System.Text.StringBuilder
+        foreach ($c in $checks) {
+            if ($c.OK) {
+                [void]$sb.AppendLine(("[PASS]  {0}" -f $c.N))
+            } else {
+                [void]$sb.AppendLine(("[FAIL]  {0}   ({1})" -f $c.N, $c.Sev))
+                [void]$sb.AppendLine(("        -> {0}" -f $c.Fix))
+            }
+            [void]$sb.AppendLine('')
+        }
+        $anyFail = @($checks | Where-Object { -not $_.OK }).Count
+        $title = if ($anyFail) { "Preflight - $anyFail issue(s) found" } else { 'Preflight - all good' }
+        $icon  = if ($anyFail) { 'Warning' } else { 'Information' }
+        [void][System.Windows.Forms.MessageBox]::Show($sb.ToString(),$title,'OK',$icon)
     }
 }
 
@@ -749,9 +863,10 @@ $timer.Add_Tick({
         $joined = ($tail -join "`r`n")
         if ($txtLog.Text -ne $joined) { $txtLog.Text=$joined; $txtLog.SelectionStart=$txtLog.Text.Length; $txtLog.ScrollToCaret() }
 
-        # stable indicator + readiness badge
-        $stab = [math]::Round($sync.StableSeconds,1)
-        if ($sync.StableSeconds -ge $StableThresholdSec) {
+        # stable indicator + readiness badge (computed live so it counts smoothly between scans)
+        $stableSec = if ($sync.StableAt) { ((Get-Date) - $sync.StableAt).TotalSeconds } else { 0 }
+        $stab = [math]::Round($stableSec,1)
+        if ($stableSec -ge $StableThresholdSec) {
             $lblStable.Text="stable OK ($stab s)"; $lblStable.ForeColor=$cGreen
             $lblReady.Text='READY'; $lblReady.ForeColor=$cGreen
         } else {
@@ -770,7 +885,7 @@ $timer.Add_Tick({
 
         # auto-capture: fire once per physical setup (gated on device signature, not just the label,
         # so the Auto +1 number bump can't cause repeated captures of the same desk)
-        if ($chkAuto.Checked -and $sync.StableSeconds -ge $StableThresholdSec -and (Test-DeskValid) -and $Script:Rows.Count -gt 0) {
+        if ($chkAuto.Checked -and $stableSec -ge $StableThresholdSec -and (Test-DeskValid) -and $Script:Rows.Count -gt 0) {
             $sig = Get-DeviceSignature
             if ($sig -and $sig -ne $Script:LastAutoSig) {
                 if (Write-CaptureRows 'auto') {
@@ -794,6 +909,7 @@ $form.Add_Shown({
     $cboFloor.SelectedIndex = 2   # default floor 3 (common); tech changes per floor
     $cboSide.SelectedIndex  = 0
     & $composeHandler
+    Update-SessionCounts
     $timer.Start()
     $txtNum.Focus()
     if (-not $sync.DDPMInstalled) {

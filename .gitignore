@@ -4,8 +4,10 @@ session-log-*.txt
 *.out.txt
 
 # Dev / throwaway test artifacts
-smoke.ps1
+smoke*.ps1
 probe-*.ps1
+test-*.ps1
+*.png
 
 # OS cruft
 Thumbs.db
