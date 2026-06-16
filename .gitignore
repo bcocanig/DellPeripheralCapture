@@ -1,0 +1,12 @@
+# Session output - never commit captured data or logs
+inventory.csv
+session-log-*.txt
+*.out.txt
+
+# Dev / throwaway test artifacts
+smoke.ps1
+probe-*.ps1
+
+# OS cruft
+Thumbs.db
+desktop.ini
