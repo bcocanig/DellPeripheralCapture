@@ -10,6 +10,23 @@ to a CSV. Built for walking hundreds of desks quickly.
 - **Confidence-scored.** Every value carries its source + age + a 0-100 score.
 - **Tech is final authority.** Any value can be edited or added by hand.
 
+## Requirements / supporting software
+
+Most of this is already on a corporate Dell laptop. **Monitors need nothing installed;
+docks need Dell Display & Peripheral Manager.** Full guide with download links and
+how-to-fix steps: **[SUPPORT-SOFTWARE.md](SUPPORT-SOFTWARE.md)**.
+
+| Software | Gives us | Importance | Get it |
+|----------|----------|------------|--------|
+| Windows PowerShell 5.1 | Runs the tool | **Required** | Built into Windows 10/11 |
+| Windows WMI (`WmiMonitorID`) | **Monitor** tags | **Required** | Built into Windows |
+| **Dell Display & Peripheral Manager (DDPM)** | **Dock** tags | **Critical for docks** | [dell.com/support/ddpm](https://www.dell.com/support/ddpm) · [Drivers & Downloads](https://www.dell.com/support/product-details/en-us/product/dell-display-peripheral-manager/drivers) |
+| Dell Command \| Monitor (optional) | Higher-confidence live dock read | Optional | [Drivers & Downloads](https://www.dell.com/support/product-details/en-us/product/command-monitor/drivers) |
+
+After installing DDPM, plug the dock in once (wait ~30-60s) so it logs a connect event —
+then the dock's tag appears in the app. Click **Preflight** in the tool to verify what's
+present and get fix instructions for anything missing.
+
 ## Run
 
 ```powershell
