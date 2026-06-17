@@ -20,12 +20,12 @@ Single PowerShell file, no install, no admin. Built for walking hundreds of desk
 The tool installs nothing and needs no admin — it only **reads** data Windows and Dell's
 own software already expose. On the laptop the tech carries:
 
-| Requirement | Get it | What it normally does | What we read from it |
-|-------------|--------|-----------------------|----------------------|
+| Requirement | Get it | What it normally does | What we read from it (where / how) |
+|-------------|--------|-----------------------|------------------------------------|
 | Windows 10/11 + PowerShell 5.1 | Built in | Runs the OS | Runs the script |
-| Windows WMI (`WmiMonitorID`) | Built in | Exposes monitor EDID info | **Monitor** Service Tags |
-| **Dell Display & Peripheral Manager (DDPM)** | [dell.com/support/ddpm](https://www.dell.com/support/ddpm) | Manages Dell monitors/docks; logs every dock connect | **Dock** Service Tags (from its logs) |
-| Dell Command \| Monitor *(optional)* | [Dell Support](https://www.dell.com/support/product-details/en-us/product/command-monitor/drivers) | Exposes Dell hardware over WMI | A live dock read on supported models |
+| Windows WMI (`WmiMonitorID`) | Built in | Exposes monitor EDID over WMI | **Monitor** Service Tags — `Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID` |
+| **Dell Display & Peripheral Manager (DDPM)** | [dell.com/support/ddpm](https://www.dell.com/support/ddpm) | Manages Dell monitors/docks; logs every dock connect | **Dock** Service Tags — from its local log `C:\ProgramData\Dell\DTP\Logs\DTP.Instrumentation.SubAgent\*.log` |
+| Dell Command \| Monitor *(optional)* | [Dell Support](https://www.dell.com/support/product-details/en-us/product/command-monitor/drivers) | Exposes Dell hardware over WMI | Live dock read — `Get-CimInstance -Namespace root\dcim\sysman` (a `DCIM_*` dock class) |
 
 > **Monitors need nothing installed. Docks need DDPM** — a dock doesn't report its tag over
 > USB, only Dell's software logs it. Without DDPM, monitors still capture but docks can't.
@@ -33,8 +33,7 @@ own software already expose. On the laptop the tech carries:
 
 ## Install & run
 
-1. **Get the files** — download this repo (green **Code → Download ZIP**) and extract it,
-   or `git clone`.
+1. **Download** this repo and extract it (or `git clone`).
 2. **Install DDPM** on the laptop (see Requirements) so dock tags work. Plug a dock in once
    afterward and wait ~30–60s so it logs a connect.
 3. **Run:**
@@ -60,17 +59,19 @@ old rows. A timestamped log is saved alongside.
 
 ## How it finds the tags
 
-| Source | Where | How | Why it's a good source |
-|--------|-------|-----|------------------------|
-| `WmiMonitorID` | WMI `root\wmi` | Read class, decode EDID | Dell burns the ST into monitor EDID; native, no install |
-| Dock PnP | PnP tree (CLI) | `Get-PnpDevice`, Dell USB `VID_413C` | Proves a dock is attached now + its model (the gate) |
-| Dell TechHub log | File: `…\DTP\Logs\DTP.Instrumentation.SubAgent\*.log` | Read newest "Connected" JSON line | Authoritative plaintext dock ST on current builds |
-| DDPM log | File: `…\DDPM.Subagent\*.log` | Read JSON line | Legacy fallback (2.3+ hashes the tag, so skipped) |
-| Dell Command \| Monitor | WMI `root\dcim\sysman` | Read `DCIM_*` dock class | Live device read — highest confidence when present |
-| `Win32_BIOS` | WMI | Read `SerialNumber` | The carrying laptop's own Service Tag |
+| Source | Where (all local to the PC) | How (command / file) | Why it's a good source |
+|--------|-----------------------------|----------------------|------------------------|
+| Monitor tags | WMI namespace `root\wmi` | `Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID` (decode EDID) | Dell burns the ST into the monitor's EDID; native, no install |
+| Dock presence | PnP device tree | `Get-PnpDevice -PresentOnly` where `InstanceId -match 'VID_413C'` | Proves a dock is attached *now* + its model (the gate) |
+| Dock tag (current) | Local log file | `C:\ProgramData\Dell\DTP\Logs\DTP.Instrumentation.SubAgent\*.log` — read newest `"Connected"` line | Authoritative plaintext dock ST on current builds |
+| Dock tag (legacy) | Local log file | `C:\ProgramData\Dell\DDPM.Subagent\*.log` | Fallback; DDPM 2.3+ hashes the tag, so skipped |
+| Dock tag (live) | WMI `root\dcim\sysman` | `Get-CimInstance -Namespace root\dcim\sysman` (`DCIM_*` dock class) | Live device read — highest confidence when present |
+| Laptop's own tag | WMI | `(Get-CimInstance Win32_BIOS).SerialNumber` | Identifies the capturing laptop |
 
-The dock's tag is **not** in any USB descriptor, so it's matched from the Dell log whose
-model equals the dock found by PnP — and only while that dock is physically present.
+The two **dock-tag log sources are plain local files** that Dell's own software writes on
+that PC — this app only **reads** them locally; nothing is sent anywhere. The dock's tag is
+**not** in any USB descriptor, so it's matched from the log line whose model equals the dock
+PnP found, and only while that dock is physically present.
 
 ## Roll your own
 

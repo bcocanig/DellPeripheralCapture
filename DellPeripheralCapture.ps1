@@ -6,7 +6,7 @@
     One tech, one laptop, walk hundreds of desks, record every monitor + dock
     Service Tag into a CSV.
 
-    See SPEC.md for the full design contract. Key principles:
+    Key principles:
       - Presence-gate everything (only report what is electrically attached now)
       - Confidence per value (source + age -> score)
       - The tech is final authority (every value editable / addable)
