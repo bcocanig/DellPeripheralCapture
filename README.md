@@ -10,6 +10,13 @@ to a CSV. Built for walking hundreds of desks quickly.
 - **Confidence-scored.** Every value carries its source + age + a 0-100 score.
 - **Tech is final authority.** Any value can be edited or added by hand.
 
+## Documentation
+
+- **[USER-GUIDE.md](USER-GUIDE.md)** - plain-English guide to every feature (start here, non-technical).
+- **[SUPPORT-SOFTWARE.md](SUPPORT-SOFTWARE.md)** - required/optional software, why, and official Dell download links.
+- **[DATA-SOURCES.md](DATA-SOURCES.md)** - every data source we poll, native commands to build your own, and the Dell/vendor fleet-audit direction.
+- **[SPEC.md](SPEC.md)** - the full design contract.
+
 ## Requirements / supporting software
 
 Most of this is already on a corporate Dell laptop. **Monitors need nothing installed;
