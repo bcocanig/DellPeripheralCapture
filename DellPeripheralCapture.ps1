@@ -398,10 +398,19 @@ function Get-DeviceSignature {
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "$AppTitle  v$AppVersion"
 $form.Size = New-Object System.Drawing.Size(920, 920)
-$form.MinimumSize = New-Object System.Drawing.Size(880, 840)
+$form.MinimumSize = New-Object System.Drawing.Size(720, 480)   # allow shrinking to fit small / high-DPI screens
 $form.StartPosition = 'CenterScreen'
+$form.MaximizeBox = $true
 $form.BackColor = $cBg
 $form.Font = $fMed
+
+# Scrollable container holding every card. If the window is shorter than the content
+# (e.g. 150% scaling on a 1080p laptop), a scrollbar appears instead of cutting cards off.
+$root = New-Object System.Windows.Forms.Panel
+$root.Dock = 'Fill'
+$root.AutoScroll = $true
+$root.BackColor = $cBg
+$form.Controls.Add($root)
 
 function New-Card($title, $x, $y, $w, $h) {
     $p = New-Object System.Windows.Forms.Panel
@@ -416,7 +425,7 @@ function New-Card($title, $x, $y, $w, $h) {
     $hd.Location = '12,8'
     $hd.AutoSize = $true
     $p.Controls.Add($hd)
-    $form.Controls.Add($p)
+    $root.Controls.Add($p)
     return $p
 }
 
@@ -905,6 +914,19 @@ $timer.Add_Tick({
 })
 
 $form.Add_Shown({
+    # Fit the window to the screen's working area so it never opens larger than the screen
+    # (high-DPI / 150% laptops report a small working area). Content scrolls inside $root.
+    try {
+        $wa = [System.Windows.Forms.Screen]::FromControl($form).WorkingArea
+        $w = [Math]::Min($form.Width,  $wa.Width)
+        $h = [Math]::Min($form.Height, $wa.Height)
+        $form.Size = New-Object System.Drawing.Size($w, $h)
+        $form.Location = New-Object System.Drawing.Point(
+            ($wa.X + [int](($wa.Width  - $w) / 2)),
+            ($wa.Y + [int](($wa.Height - $h) / 2)))
+        Add-Log INFO ("Window fit to working area {0}x{1} -> form {2}x{3}" -f $wa.Width,$wa.Height,$w,$h)
+    } catch { Add-Log WARN "window fit: $_" }
+
     Run-Preflight $false
     $cboFloor.SelectedIndex = 2   # default floor 3 (common); tech changes per floor
     $cboSide.SelectedIndex  = 0

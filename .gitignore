@@ -12,3 +12,6 @@ test-*.ps1
 # OS cruft
 Thumbs.db
 desktop.ini
+
+# transient
+*.err
